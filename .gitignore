@@ -6,3 +6,5 @@ trader.log
 trader-err.log
 .env
 node_modules/
+*.tmp
+live-state.corrupt-*.json

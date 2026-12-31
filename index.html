@@ -110,10 +110,24 @@
   </div>
 
   <script>
+    // Token names, labels and notes come from on-chain / third-party data, so never trust them as HTML.
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+    }
+
+    // Only allow ordinary web links in href (blocks javascript: and similar schemes).
+    function safeUrl(u) {
+      try {
+        const parsed = new URL(String(u));
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return esc(parsed.href);
+      } catch {}
+      return '#';
+    }
+
     function chainTag(net) {
       const cls = net === 'solana' ? 'sol' : net === 'base' ? 'base' : 'bsc';
-      const label = net === 'solana' ? 'SOL' : net.toUpperCase();
-      return `<span class="tag ${cls}">${label}</span>`;
+      const label = net === 'solana' ? 'SOL' : String(net ?? '').toUpperCase();
+      return `<span class="tag ${cls}">${esc(label)}</span>`;
     }
 
     function fmtTime(iso) {
@@ -378,7 +392,7 @@
           if (evs) nearEvents.push(...evs);
         }
         const evHtml = nearEvents.length
-          ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid #334155;color:#38bdf8">${nearEvents.map(ev => ev.detail).join('<br/>')}</div>`
+          ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid #334155;color:#38bdf8">${nearEvents.map(ev => esc(ev.detail)).join('<br/>')}</div>`
           : '';
 
         tip.innerHTML = `
@@ -446,14 +460,14 @@
       } else {
         const rows = state.openPositions.map(p => `
           <tr>
-            <td>${chainTag(p.network)} <b>${p.symbol}</b> <span class="sub">(${p.dexId})</span></td>
+            <td>${chainTag(p.network)} <b>${esc(p.symbol)}</b> <span class="sub">(${esc(p.dexId)})</span></td>
             <td>${fmtTime(p.entryTime)} <span class="sub">(${p.heldMinutes}分)</span></td>
             <td>$${p.investedUsd.toFixed(2)}</td>
             <td>${fmtPrice(p.entryPriceUsd)} → ${fmtPrice(p.currentPriceUsd)}</td>
             <td class="${p.unrealizedPnlUsd >= 0 ? 'pos' : 'neg'}"><b>${p.unrealizedPnlUsd >= 0 ? '+' : ''}$${p.unrealizedPnlUsd.toFixed(2)} (${p.unrealizedPnlPct >= 0 ? '+' : ''}${p.unrealizedPnlPct.toFixed(2)}%)</b></td>
             <td>$${Math.round(p.currentLiquidityUsd).toLocaleString()}</td>
-            <td>${p.entryReason}</td>
-            <td><a class="btn" href="${p.gmgnUrl}" target="_blank">GMGN</a><a class="btn" href="${p.dexScreenerUrl}" target="_blank">圖表</a></td>
+            <td>${esc(p.entryReason)}</td>
+            <td><a class="btn" href="${safeUrl(p.gmgnUrl)}" target="_blank">GMGN</a><a class="btn" href="${safeUrl(p.dexScreenerUrl)}" target="_blank">圖表</a></td>
           </tr>
         `).join('');
         document.getElementById('openWrap').innerHTML = `<table><thead><tr><th>代幣</th><th>進場時間</th><th>投入</th><th>進場 → 現價</th><th>未實現損益 (含費)</th><th>池子流動性</th><th>進場評分理由</th><th>連結</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -463,7 +477,7 @@
       const smCfg = config.smartMoney || { wallets: [] };
       document.getElementById('smCount').textContent = `監聽中：${(smCfg.wallets || []).length} 個 Solana 錢包（動態跟單單筆 $${dp.copyTradeSizeUsd}）`;
       document.getElementById('smWallets').innerHTML = (smCfg.wallets || []).map(w =>
-        `<a class="tag sol" style="text-decoration:none" href="https://gmgn.ai/sol/address/${w.address}" target="_blank" title="${w.address}">${w.label}</a>`
+        `<a class="tag sol" style="text-decoration:none" href="https://gmgn.ai/sol/address/${esc(w.address)}" target="_blank" title="${esc(w.address)}">${esc(w.label)}</a>`
       ).join('');
       const smEvents = state.smartMoneyEvents || [];
       if (!smEvents.length) {
@@ -472,12 +486,12 @@
         const rows = smEvents.slice(0, 15).map(ev => `
           <tr>
             <td>${fmtTime(ev.time)}</td>
-            <td><a class="btn" href="${ev.gmgnWalletUrl}" target="_blank">${ev.walletLabel}</a></td>
+            <td><a class="btn" href="${safeUrl(ev.gmgnWalletUrl)}" target="_blank">${esc(ev.walletLabel)}</a></td>
             <td class="${ev.action === 'BUY' ? 'pos' : 'neg'}"><b>${ev.action === 'BUY' ? '買進 BUY' : '賣出 SELL'}</b></td>
-            <td><b>${ev.symbol}</b> <span class="sub">${ev.mint.slice(0, 6)}...${ev.mint.slice(-4)}</span></td>
+            <td><b>${esc(ev.symbol)}</b> <span class="sub">${esc(ev.mint.slice(0, 6))}...${esc(ev.mint.slice(-4))}</span></td>
             <td>${ev.amountDelta > 0 ? '+' : ''}${Number(ev.amountDelta).toLocaleString()}</td>
-            <td class="${ev.statusNote.includes('已跟單') || ev.statusNote.includes('已跟隨') ? 'pos' : 'sub'}">${ev.statusNote}</td>
-            <td><a class="btn" href="${ev.gmgnTokenUrl}" target="_blank">GMGN</a></td>
+            <td class="${ev.statusNote.includes('已跟單') || ev.statusNote.includes('已跟隨') ? 'pos' : 'sub'}">${esc(ev.statusNote)}</td>
+            <td><a class="btn" href="${safeUrl(ev.gmgnTokenUrl)}" target="_blank">GMGN</a></td>
           </tr>
         `).join('');
         document.getElementById('smWrap').innerHTML = `<table><thead><tr><th>時間</th><th>聰明錢錢包</th><th>動作</th><th>代幣</th><th>數量變化</th><th>系統動作</th><th>連結</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -489,7 +503,7 @@
       } else {
         const rows = state.latestCandidates.slice(0, 15).map(c => `
           <tr>
-            <td>${chainTag(c.network)} <b>${c.symbol}</b> <span class="tag">${c.sourceTag}</span></td>
+            <td>${chainTag(c.network)} <b>${esc(c.symbol)}</b> <span class="tag">${esc(c.sourceTag)}</span></td>
             <td><b class="${c.eligible ? 'pos' : ''}">${c.score}</b></td>
             <td>${fmtPrice(c.priceUsd)}</td>
             <td class="${c.m5Change >= 0 ? 'pos' : 'neg'}">${c.m5Change >= 0 ? '+' : ''}${c.m5Change.toFixed(1)}%</td>
@@ -497,8 +511,8 @@
             <td>$${Math.round(c.liquidityUsd).toLocaleString()}</td>
             <td>${c.buys5m} 買 / ${c.sells5m} 賣 (${c.buySellRatio5m})</td>
             <td>${c.unique15m} 人</td>
-            <td class="${c.eligible ? 'pos' : 'sub'}">${c.note}</td>
-            <td><a class="btn" href="${c.gmgnUrl}" target="_blank">GMGN</a><a class="btn" href="${c.dexScreenerUrl}" target="_blank">圖表</a></td>
+            <td class="${c.eligible ? 'pos' : 'sub'}">${esc(c.note)}</td>
+            <td><a class="btn" href="${safeUrl(c.gmgnUrl)}" target="_blank">GMGN</a><a class="btn" href="${safeUrl(c.dexScreenerUrl)}" target="_blank">圖表</a></td>
           </tr>
         `).join('');
         document.getElementById('candWrap').innerHTML = `<table><thead><tr><th>代幣</th><th>評分</th><th>現價</th><th>5m 漲跌</th><th>5m 量</th><th>流動性</th><th>5m 買賣單</th><th>15m 錢包數</th><th>篩選狀態／原因</th><th>連結</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -511,12 +525,12 @@
       } else {
         const rows = state.closedTrades.slice(0, 30).map(t => `
           <tr>
-            <td>${chainTag(t.network)} <b>${t.symbol}</b></td>
+            <td>${chainTag(t.network)} <b>${esc(t.symbol)}</b></td>
             <td>${fmtTime(t.entryTime)} → ${fmtTime(t.exitTime)} (${t.heldMinutes}分)</td>
             <td>$${t.investedUsd.toFixed(2)}</td>
             <td class="${t.pnlUsd >= 0 ? 'pos' : 'neg'}"><b>${t.pnlUsd >= 0 ? '+' : ''}$${t.pnlUsd.toFixed(2)} (${t.pnlPct >= 0 ? '+' : ''}${t.pnlPct.toFixed(2)}%)</b></td>
-            <td>${t.exitReason}</td>
-            <td><a class="btn" href="${t.gmgnUrl}" target="_blank">GMGN</a><a class="btn" href="${t.dexScreenerUrl}" target="_blank">圖表</a></td>
+            <td>${esc(t.exitReason)}</td>
+            <td><a class="btn" href="${safeUrl(t.gmgnUrl)}" target="_blank">GMGN</a><a class="btn" href="${safeUrl(t.dexScreenerUrl)}" target="_blank">圖表</a></td>
           </tr>
         `).join('');
         document.getElementById('closedWrap').innerHTML = `<table><thead><tr><th>代幣</th><th>進出場時間</th><th>投入</th><th>淨損益</th><th>出場原因</th><th>連結</th></tr></thead><tbody>${rows}</tbody></table>`;

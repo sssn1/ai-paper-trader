@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,6 +23,40 @@ const IGNORED_SOL_MINTS = new Set([
 const GMGN_CHAIN_MAP = { solana: 'sol', base: 'base', bsc: 'bsc' };
 const DEXSCREENER_CHAIN_MAP = { solana: 'solana', base: 'base', bsc: 'bsc' };
 const rugCheckCache = new Map();
+const FETCH_TIMEOUT_MS = 10_000;
+
+// Every outbound request gets a hard deadline so one stalled endpoint cannot freeze the whole loop.
+function fetchT(url, opts = {}) {
+  return fetch(url, { ...opts, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+}
+
+// If RugCheck cannot be reached we cannot vouch for the token, so the default is to not buy.
+function securityCheckUnavailable(sc, why) {
+  const block = sc.blockOnCheckFailure ?? true;
+  return {
+    pass: !block,
+    summary: block ? `安檢服務無回應 (${why})，保守不買` : `安檢服務無回應 (${why})，依設定放行`,
+    insiderPct: null,
+    top10Pct: null,
+  };
+}
+
+// Write to a temp file then rename, so a crash mid-write never leaves a half-written file behind.
+function writeFileAtomic(path, data) {
+  const tmpPath = `${path}.tmp`;
+  writeFileSync(tmpPath, data, 'utf8');
+  try {
+    renameSync(tmpPath, path);
+  } catch {
+    // Windows refuses to replace a file another process holds open; fall back to a direct write.
+    writeFileSync(path, data, 'utf8');
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 async function checkSolTokenSecurity(mint, cfg) {
   const sc = cfg.securityCheck;
@@ -34,9 +68,9 @@ async function checkSolTokenSecurity(mint, cfg) {
     return cached.res;
   }
   try {
-    const res = await fetch(`https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`);
+    const res = await fetchT(`https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`);
     if (!res.ok) {
-      return { pass: true, summary: '安檢逾時放行', insiderPct: null, top10Pct: null };
+      return securityCheckUnavailable(sc, `HTTP ${res.status}`);
     }
     const d = await res.json();
     const lpAccounts = new Set();
@@ -86,8 +120,8 @@ async function checkSolTokenSecurity(mint, cfg) {
     };
     rugCheckCache.set(mint, { ts: Date.now(), res: out });
     return out;
-  } catch {
-    return { pass: true, summary: '安檢略過', insiderPct: null, top10Pct: null };
+  } catch (err) {
+    return securityCheckUnavailable(sc, err?.name === 'TimeoutError' ? '逾時' : '連線失敗');
   }
 }
 
@@ -97,10 +131,14 @@ function loadConfig() {
 
 function loadOrInitState(cfg) {
   if (existsSync(STATE_PATH)) {
+    const raw = readFileSync(STATE_PATH, 'utf8');
     try {
-      return JSON.parse(readFileSync(STATE_PATH, 'utf8'));
-    } catch {
-      // fall through to fresh state
+      return JSON.parse(raw);
+    } catch (err) {
+      // Keep the unreadable file instead of silently overwriting the whole trading history.
+      const backupPath = join(__dirname, `live-state.corrupt-${Date.now()}.json`);
+      renameSync(STATE_PATH, backupPath);
+      console.error(`[存檔損毀] live-state.json 無法解析 (${err.message})，已備份為 ${backupPath}，改以全新狀態起跑。`);
     }
   }
   const nowIso = new Date().toISOString();
@@ -128,7 +166,7 @@ function sleep(ms) {
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url, {
+  const res = await fetchT(url, {
     headers: { Accept: 'application/json;version=20230302' },
   });
   if (!res.ok) {
@@ -202,9 +240,9 @@ async function fetchDexScreenerPoolsForNetwork(network) {
   const results = [];
   try {
     const [profiles, boosts, topBoosts] = await Promise.all([
-      fetch('https://api.dexscreener.com/token-profiles/latest/v1').then((r) => (r.ok ? r.json() : [])).catch(() => []),
-      fetch('https://api.dexscreener.com/token-boosts/latest/v1').then((r) => (r.ok ? r.json() : [])).catch(() => []),
-      fetch('https://api.dexscreener.com/token-boosts/top/v1').then((r) => (r.ok ? r.json() : [])).catch(() => []),
+      fetchT('https://api.dexscreener.com/token-profiles/latest/v1').then((r) => (r.ok ? r.json() : [])).catch(() => []),
+      fetchT('https://api.dexscreener.com/token-boosts/latest/v1').then((r) => (r.ok ? r.json() : [])).catch(() => []),
+      fetchT('https://api.dexscreener.com/token-boosts/top/v1').then((r) => (r.ok ? r.json() : [])).catch(() => []),
     ]);
     const addrs = [
       ...new Set(
@@ -215,7 +253,7 @@ async function fetchDexScreenerPoolsForNetwork(network) {
     ].slice(0, 30);
 
     if (addrs.length > 0) {
-      const res = await fetch(`https://api.dexscreener.com/tokens/v1/${network}/${addrs.join(',')}`);
+      const res = await fetchT(`https://api.dexscreener.com/tokens/v1/${network}/${addrs.join(',')}`);
       if (res.ok) {
         const pairs = await res.json();
         if (Array.isArray(pairs)) {
@@ -243,12 +281,12 @@ async function fetchPumpFunPools() {
   const results = [];
   // 1. Official Pump.fun v3 currently-live coins -> batch enrich with DexScreener live pair metrics
   try {
-    const res = await fetch('https://frontend-api-v3.pump.fun/coins/currently-live?offset=0&limit=20&includeNsfw=false');
+    const res = await fetchT('https://frontend-api-v3.pump.fun/coins/currently-live?offset=0&limit=20&includeNsfw=false');
     if (res.ok) {
       const coins = await res.json();
       const mints = [...new Set((coins || []).map((c) => c && c.mint).filter(Boolean))].slice(0, 25);
       if (mints.length > 0) {
-        const dsRes = await fetch(`https://api.dexscreener.com/tokens/v1/solana/${mints.join(',')}`);
+        const dsRes = await fetchT(`https://api.dexscreener.com/tokens/v1/solana/${mints.join(',')}`);
         if (dsRes.ok) {
           const pairs = await dsRes.json();
           if (Array.isArray(pairs)) {
@@ -419,10 +457,14 @@ async function updateOpenPositions(state, cfg) {
   }
 
   const freshPools = new Map();
+  // Networks whose quote lookup actually answered this cycle (so "no quote" is not just an API outage).
+  const geckoAnswered = new Set();
+  const dexScreenerAnswered = new Set();
   for (const [net, addrs] of byNet.entries()) {
     try {
       const url = `https://api.geckoterminal.com/api/v2/networks/${net}/pools/multi/${addrs.join(',')}`;
       const json = await fetchJson(url);
+      geckoAnswered.add(net);
       for (const item of json.data || []) {
         const parsed = parsePool(item, net, 'holding');
         freshPools.set(`${net}:${parsed.poolAddress}`, parsed);
@@ -439,10 +481,11 @@ async function updateOpenPositions(state, cfg) {
     if (missingPositions.length > 0) {
       try {
         const mints = [...new Set(missingPositions.map((p) => p.tokenAddress))].slice(0, 30);
-        const res = await fetch(`https://api.dexscreener.com/tokens/v1/${net}/${mints.join(',')}`);
+        const res = await fetchT(`https://api.dexscreener.com/tokens/v1/${net}/${mints.join(',')}`);
         if (res.ok) {
           const pairs = await res.json();
           if (Array.isArray(pairs)) {
+            dexScreenerAnswered.add(net);
             for (const pair of pairs) {
               const parsed = parseDexScreenerPair(pair, 'DexScreener');
               const byPoolKey = `${net}:${parsed.poolAddress}`;
@@ -467,9 +510,44 @@ async function updateOpenPositions(state, cfg) {
       freshPools.get(`${pos.network}:${pos.poolAddress}`) ||
       freshPools.get(`${pos.network}:token:${pos.tokenAddress}`);
     if (!live || !live.priceUsd) {
+      // A position whose pool has vanished must not sit in equity at its last known price forever.
+      const lookupAnswered = pos.tokenAddress ? dexScreenerAnswered.has(pos.network) : geckoAnswered.has(pos.network);
+      const timeoutMinutes = cfg.exit.missingPriceTimeoutMinutes ?? 10;
+      if (lookupAnswered && timeoutMinutes > 0) {
+        if (!pos.missingPriceSince) pos.missingPriceSince = new Date().toISOString();
+        const missingMinutes = (Date.now() - new Date(pos.missingPriceSince).getTime()) / 60000;
+        if (missingMinutes >= timeoutMinutes) {
+          const heldMinutes = (Date.now() - new Date(pos.entryTime).getTime()) / 60000;
+          const exitReason = `查無報價超過 ${timeoutMinutes} 分鐘，視為歸零結算`;
+          state.realizedPnl = Number((state.realizedPnl - pos.investedUsd).toFixed(4));
+          state.closedTrades.unshift({
+            network: pos.network,
+            symbol: pos.symbol,
+            pairName: pos.pairName,
+            tokenAddress: pos.tokenAddress,
+            poolAddress: pos.poolAddress,
+            gmgnUrl: pos.gmgnUrl,
+            dexScreenerUrl: pos.dexScreenerUrl,
+            entryTime: pos.entryTime,
+            exitTime: new Date().toISOString(),
+            heldMinutes: Number(heldMinutes.toFixed(1)),
+            investedUsd: pos.investedUsd,
+            entryPriceUsd: pos.entryPriceUsd,
+            exitPriceUsd: 0,
+            pnlUsd: Number((-pos.investedUsd).toFixed(2)),
+            pnlPct: -100,
+            totalFeesUsd: Number(Number(pos.entryFeeUsd || 0).toFixed(3)),
+            entryReason: pos.entryReason,
+            exitReason,
+          });
+          console.log(`[平倉] ${pos.network.toUpperCase()} ${pos.symbol} | 損益 -${pos.investedUsd.toFixed(2)} USD | ${exitReason}`);
+          continue;
+        }
+      }
       remaining.push(pos);
       continue;
     }
+    delete pos.missingPriceSince;
 
     pos.currentPriceUsd = live.priceUsd;
     pos.currentLiquidityUsd = live.liquidityUsd;
@@ -731,11 +809,10 @@ function saveOutputs(state, cfg) {
     state.equityHistory = state.equityHistory.slice(-500);
   }
 
-  writeFileSync(STATE_PATH, JSON.stringify(state, null, 2), 'utf8');
-  writeFileSync(
+  writeFileAtomic(STATE_PATH, JSON.stringify(state, null, 2));
+  writeFileAtomic(
     DATA_JS_PATH,
-    `window.LIVE_TRADER_DATA = ${JSON.stringify({ config: cfg, state }).replace(/</g, '\\u003c')};\n`,
-    'utf8'
+    `window.LIVE_TRADER_DATA = ${JSON.stringify({ config: cfg, state }).replace(/</g, '\\u003c')};\n`
   );
 
   const wins = state.closedTrades.filter((t) => t.pnlUsd > 0).length;
@@ -776,11 +853,11 @@ function saveOutputs(state, cfg) {
     }
   }
 
-  writeFileSync(REPORT_MD_PATH, md.join('\n') + '\n', 'utf8');
+  writeFileAtomic(REPORT_MD_PATH, md.join('\n') + '\n');
 }
 
 async function solanaRpc(rpcUrl, method, params) {
-  const res = await fetch(rpcUrl, {
+  const res = await fetchT(rpcUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -794,7 +871,7 @@ async function solanaRpc(rpcUrl, method, params) {
 async function fetchTopSolPoolByMint(mint) {
   // Try DexScreener first (indexes newly graduated PumpSwap/Pump.fun pools faster)
   try {
-    const res = await fetch(`https://api.dexscreener.com/tokens/v1/solana/${encodeURIComponent(mint)}`);
+    const res = await fetchT(`https://api.dexscreener.com/tokens/v1/solana/${encodeURIComponent(mint)}`);
     if (res.ok) {
       const pairs = await res.json();
       if (Array.isArray(pairs) && pairs.length > 0) {
@@ -838,8 +915,10 @@ async function trackSmartMoney(state, cfg) {
         state.walletLastSig[w.address] = sigs[0].signature;
       }
 
-      // Process oldest-to-newest among fetched signatures
-      const toInspect = sigs.filter((s) => !s.err).slice(0, isInit ? 2 : 4).reverse();
+      // Process oldest-to-newest. The cursor above has already moved past every fetched signature,
+      // so inspect all of them; anything skipped here would never be looked at again.
+      const okSigs = sigs.filter((s) => !s.err);
+      const toInspect = (isInit ? okSigs.slice(0, 2) : okSigs).reverse();
       for (const s of toInspect) {
         const tx = await solanaRpc(sm.rpcUrl, 'getTransaction', [
           s.signature,

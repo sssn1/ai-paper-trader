@@ -38,10 +38,12 @@
     "stagnantMinVolume5mUsd": 1500,
     "stagnantMaxMovePct": 0.04,
     "maxHoldMinutes": 45,
+    "missingPriceTimeoutMinutes": 10,
     "weakMomentumBuySellRatio5m": 0.75
   },
   "securityCheck": {
     "enabled": true,
+    "blockOnCheckFailure": true,
     "maxInsiderPct": 5,
     "maxSingleHolderPct": 12,
     "maxTop10NonLpPct": 40,
