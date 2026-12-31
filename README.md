@@ -9,6 +9,18 @@
 - **實時手續費與動態滑價**：每筆進出場與每輪淨值計算皆即時扣除 `1%` DEX 手續費 + 依池子流動性計算的 AMM 動態滑價；並內建撤池殘值防灌水保護。持倉連續 `10` 分鐘查無報價（`exit.missingPriceTimeoutMinutes`，設 `0` 可關閉）視為歸零結算，避免以舊價虛增淨值。
 - **動態複利倉位**：依總淨值自動縮放單筆金額（`10%`／跟單 `14%`）與最大同時持倉檔數（`5～10` 檔）。
 
+## 風控與績效統計
+以下項目都在 `live-config.json` 設定，刪掉或設為 `0` 即關閉該項：
+- **跟單防釣魚**：只有聰明錢「自己簽名且真的付出 SOL／穩定幣」才算買進，被空投或轉入的代幣不跟單（`smartMoney.minSolFlowForCopy`）。賣出同理，單純轉出不跟賣；減碼比例低於 `smartMoney.copySellMinFraction`（預設 `0.5`）也不跟賣。
+- **進場過濾**：池子建立未滿 `filters.minPoolAgeMinutes` 分鐘、或 1 小時漲跌超出 `filters.minH1ChangePct`～`filters.maxH1ChangePct` 不進場。
+- **出場冷卻**：任何平倉後 `risk.reentryCooldownMinutes` 分鐘內不再買同一個代幣。
+- **依池子深度限制單筆金額**：單筆不超過池子流動性的 `risk.maxPctOfPoolLiquidity`（預設 `0.5%`）。
+- **整體煞車**：單日（UTC）虧損達 `risk.maxDailyLossPct`、或連續虧損 `risk.maxConsecutiveLosses` 筆後暫停**新進場**（持倉照常管理與出場），後者暫停 `risk.pauseMinutesAfterLosses` 分鐘。
+- **績效統計**：戰情室與 `report.md` 會依進場來源、出場原因、跟單錢包拆解勝率、平均賺賠、賺賠比與每筆期望值，並記錄最大回撤。每筆交易會標上當時的策略設定版本，方便比較調參前後的成績。
+- 跟單買賣現在與一般買賣使用同一套手續費與動態滑價計算。
+
+執行自動測試：`node --test`
+
 ## 快速使用
 1. **看即時戰情室與歷史戰績**：直接雙擊 **`index.html`**（不需安裝任何環境即可查看現有紀錄與互動曲線；運行中每 1 秒自動刷新）。
 2. **純背景啟動模擬盤（無黑視窗）**：確認電腦已安裝 Node.js（v18+），雙擊 **`start-background.bat`**。

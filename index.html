@@ -84,6 +84,11 @@
     </div>
 
     <div class="card">
+      <h2><span>績效統計（依進場來源／出場原因拆解）</span><span class="sub" id="statsSummary"></span></h2>
+      <div id="statsWrap"></div>
+    </div>
+
+    <div class="card">
       <h2><span>目前持倉（即時盯盤中）</span><span class="sub" id="openCount"></span></h2>
       <div id="openWrap"></div>
     </div>
@@ -452,6 +457,38 @@
       const eventsByIdx = mapTradeEvents(state.equityHistory, state);
       drawEquity(state.equityHistory, state.startingCapital, chartState.hoverIdx, eventsByIdx);
       document.getElementById('curveRange').textContent = `共 ${state.equityHistory.length} 個紀錄點`;
+
+      // Performance stats & risk brake status
+      const stats = state.stats;
+      const risk = state.risk || {};
+      const paused = risk.pausedUntil && new Date(risk.pausedUntil).getTime() > Date.now();
+      document.getElementById('statsSummary').textContent =
+        `最大回撤 ${Number(state.maxDrawdownPct || 0).toFixed(2)}%｜策略設定版本 ${state.strategyVersion || '-'}` +
+        (paused ? `｜風控暫停進場中（至 ${fmtTime(risk.pausedUntil)}）：${risk.pauseReason || ''}` : '');
+      if (!stats || !stats.overall || !stats.overall.trades) {
+        document.getElementById('statsWrap').innerHTML = '<div class="empty">尚無已平倉交易，有紀錄後會在這裡顯示各進場來源與出場原因的賺賠統計。</div>';
+      } else {
+        const usd = v => `${v >= 0 ? '+' : ''}$${Number(v).toFixed(2)}`;
+        const statRow = (group, s, label) => `
+          <tr>
+            <td class="sub">${esc(group)}</td>
+            <td><b>${esc(label ?? s.key)}</b></td>
+            <td>${Number(s.trades)}</td>
+            <td>${Number(s.winRatePct).toFixed(1)}%</td>
+            <td class="${s.totalPnlUsd >= 0 ? 'pos' : 'neg'}"><b>${usd(s.totalPnlUsd)}</b></td>
+            <td class="pos">${s.avgWinUsd ? usd(s.avgWinUsd) : '-'}</td>
+            <td class="neg">${s.avgLossUsd ? usd(s.avgLossUsd) : '-'}</td>
+            <td>${s.payoffRatio == null ? '-' : Number(s.payoffRatio).toFixed(2)}</td>
+            <td class="${s.expectancyUsd >= 0 ? 'pos' : 'neg'}">${usd(s.expectancyUsd)}</td>
+          </tr>`;
+        const rows = [
+          statRow('整體', stats.overall, '全部交易'),
+          ...(stats.bySource || []).map(s => statRow('進場來源', s)),
+          ...(stats.byExit || []).map(s => statRow('出場原因', s)),
+          ...(stats.byWallet || []).map(s => statRow('跟單錢包', s)),
+        ].join('');
+        document.getElementById('statsWrap').innerHTML = `<table><thead><tr><th>分類</th><th>項目</th><th>筆數</th><th>勝率</th><th>總損益</th><th>平均賺</th><th>平均賠</th><th>賺賠比</th><th>每筆期望值</th></tr></thead><tbody>${rows}</tbody></table>`;
+      }
 
       // Open positions
       document.getElementById('openCount').textContent = `${state.openPositions.length} / ${dp.maxOpenPositions} 倉（依淨值自動縮放：單筆 $${dp.tradeSizeUsd}）`;

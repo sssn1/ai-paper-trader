@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -56,6 +57,281 @@ function writeFileAtomic(path, data) {
       // ignore
     }
   }
+}
+
+const MIN_ALLOC_USD = 5;
+
+const EXIT_LABELS = {
+  stopLoss: '停損',
+  takeProfit: '停利',
+  trailing: '移動停利',
+  stagnant: '死水換倉',
+  timeout: '超時出場',
+  rug: '撤池風控',
+  copySell: '跟隨賣出',
+  missingPrice: '查無報價歸零',
+};
+
+// Older records have no exitCategory; recover it from the reason text so history still gets classified.
+function inferExitCategory(trade) {
+  if (trade.exitCategory) return trade.exitCategory;
+  const r = trade.exitReason || '';
+  if (r.includes('硬停損')) return 'stopLoss';
+  if (r.includes('停利目標')) return 'takeProfit';
+  if (r.includes('移動停利')) return 'trailing';
+  if (r.includes('死水')) return 'stagnant';
+  if (r.includes('超時')) return 'timeout';
+  if (r.includes('撤池')) return 'rug';
+  if (r.includes('跟隨平倉')) return 'copySell';
+  if (r.includes('查無報價')) return 'missingPrice';
+  return 'other';
+}
+
+function inferEntrySource(trade) {
+  if (trade.entrySource) return trade.entrySource;
+  return (trade.entryReason || '').startsWith('聰明錢跟單') ? '聰明錢跟單' : '掃描';
+}
+
+function inferWalletLabel(trade) {
+  if (trade.copiedFromLabel) return trade.copiedFromLabel;
+  if (inferEntrySource(trade) !== '聰明錢跟單') return null;
+  const hit = /\[(.+?)\]/.exec(trade.entryReason || '');
+  return hit ? hit[1] : null;
+}
+
+function summarizeTrades(trades) {
+  const r2 = (n) => Number(n.toFixed(2));
+  const wins = trades.filter((t) => t.pnlUsd > 0);
+  const losses = trades.filter((t) => t.pnlUsd <= 0);
+  const sum = (arr) => arr.reduce((s, t) => s + Number(t.pnlUsd || 0), 0);
+  const grossWin = sum(wins);
+  const grossLoss = Math.abs(sum(losses));
+  const avgWin = wins.length ? grossWin / wins.length : 0;
+  const avgLoss = losses.length ? -grossLoss / losses.length : 0;
+  return {
+    trades: trades.length,
+    winRatePct: trades.length ? r2((wins.length / trades.length) * 100) : 0,
+    totalPnlUsd: r2(grossWin - grossLoss),
+    avgWinUsd: r2(avgWin),
+    avgLossUsd: r2(avgLoss),
+    // Average win divided by average loss; with the win rate this tells whether the rules can break even.
+    payoffRatio: avgLoss < 0 ? r2(avgWin / -avgLoss) : null,
+    profitFactor: grossLoss > 0 ? r2(grossWin / grossLoss) : null,
+    expectancyUsd: trades.length ? r2((grossWin - grossLoss) / trades.length) : 0,
+  };
+}
+
+// Win rate alone cannot tell which rules work, so break results down by where a trade came from and how it ended.
+function computeStats(closedTrades) {
+  const groupBy = (keyOf) => {
+    const groups = new Map();
+    for (const t of closedTrades) {
+      const key = keyOf(t);
+      if (key == null) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(t);
+    }
+    return [...groups.entries()]
+      .map(([key, trades]) => ({ key, ...summarizeTrades(trades) }))
+      .sort((a, b) => b.trades - a.trades);
+  };
+  return {
+    overall: summarizeTrades(closedTrades),
+    bySource: groupBy(inferEntrySource),
+    byExit: groupBy((t) => EXIT_LABELS[inferExitCategory(t)] || '其他'),
+    byWallet: groupBy(inferWalletLabel),
+  };
+}
+
+// Short fingerprint of the strategy settings, stamped on every trade so results from different settings can be told apart.
+function strategyVersion(cfg) {
+  const { smartMoney = {}, ...rest } = cfg;
+  const { wallets, rpcUrl, ...smRest } = smartMoney;
+  return createHash('sha1').update(JSON.stringify({ ...rest, smartMoney: smRest })).digest('hex').slice(0, 8);
+}
+
+function isInCooldown(state, network, tokenAddress) {
+  const until = state.tokenCooldowns?.[`${network}:${tokenAddress}`];
+  return Boolean(until) && new Date(until).getTime() > Date.now();
+}
+
+function pruneCooldowns(state) {
+  if (!state.tokenCooldowns) state.tokenCooldowns = {};
+  for (const [key, until] of Object.entries(state.tokenCooldowns)) {
+    if (new Date(until).getTime() <= Date.now()) delete state.tokenCooldowns[key];
+  }
+}
+
+// Keep a single order small relative to the pool so our own trade does not move the price much.
+function capAllocByLiquidity(allocUsd, liquidityUsd, cfg) {
+  const pct = cfg.risk?.maxPctOfPoolLiquidity;
+  if (!pct || !(liquidityUsd > 0)) return allocUsd;
+  return Math.min(allocUsd, liquidityUsd * pct);
+}
+
+function entriesPaused(state) {
+  const until = state.risk?.pausedUntil;
+  return Boolean(until) && new Date(until).getTime() > Date.now();
+}
+
+function pauseEntries(state, untilMs, reason) {
+  state.risk.pausedUntil = new Date(untilMs).toISOString();
+  state.risk.pauseReason = reason;
+  console.log(`[風控暫停進場] ${reason}（至 ${state.risk.pausedUntil}）`);
+}
+
+// Portfolio-level brake: stops NEW entries after a bad day. Open positions keep being managed and exited.
+function updateRiskState(state, cfg, equity) {
+  if (!state.risk) state.risk = { consecutiveLosses: 0 };
+  const risk = state.risk;
+  if (risk.pausedUntil && new Date(risk.pausedUntil).getTime() <= Date.now()) {
+    risk.pausedUntil = null;
+    risk.pauseReason = null;
+  }
+  const dayKey = new Date().toISOString().slice(0, 10); // UTC day
+  if (risk.dayKey !== dayKey) {
+    risk.dayKey = dayKey;
+    risk.dayStartEquity = equity;
+  }
+  const maxDailyLossPct = cfg.risk?.maxDailyLossPct;
+  if (maxDailyLossPct > 0 && risk.dayStartEquity > 0 && !entriesPaused(state)) {
+    const dayLossPct = (risk.dayStartEquity - equity) / risk.dayStartEquity;
+    if (dayLossPct >= maxDailyLossPct) {
+      const nextUtcMidnight = Date.parse(`${dayKey}T00:00:00Z`) + 24 * 60 * 60 * 1000;
+      pauseEntries(state, nextUtcMidnight, `單日虧損 ${(dayLossPct * 100).toFixed(1)}% 達上限 ${(maxDailyLossPct * 100).toFixed(0)}%`);
+    }
+  }
+}
+
+// Single place that books an entry, so scanner buys and copy buys pay the same fee and slippage.
+function openPosition(state, cfg, pool, allocUsd, extra = {}) {
+  const entryFeeUsd = allocUsd * cfg.dexFeePct;
+  const netSpendUsd = allocUsd - entryFeeUsd;
+  const slipPct = calcDynamicSlippagePct(netSpendUsd, pool.liquidityUsd, cfg);
+  const effectiveEntryPrice = pool.priceUsd * (1 + slipPct);
+  const qty = netSpendUsd / effectiveEntryPrice;
+
+  state.cash = Number((state.cash - allocUsd).toFixed(4));
+  state.totalFeesPaid = Number((state.totalFeesPaid + entryFeeUsd).toFixed(4));
+  state.totalSlippagePaid = Number(((state.totalSlippagePaid || 0) + netSpendUsd * slipPct).toFixed(4));
+
+  const estInitNet = qty * pool.priceUsd * (1 - slipPct) * (1 - cfg.dexFeePct);
+  const pos = {
+    network: pool.network,
+    symbol: pool.symbol,
+    pairName: pool.pairName,
+    dexId: pool.dexId,
+    tokenAddress: pool.tokenAddress,
+    poolAddress: pool.poolAddress,
+    gmgnUrl: pool.gmgnUrl,
+    dexScreenerUrl: pool.dexScreenerUrl,
+    entryTime: new Date().toISOString(),
+    heldMinutes: 0,
+    investedUsd: Number(allocUsd.toFixed(2)),
+    entryFeeUsd: Number(entryFeeUsd.toFixed(4)),
+    entryPriceUsd: effectiveEntryPrice,
+    currentPriceUsd: pool.priceUsd,
+    peakPriceUsd: pool.priceUsd,
+    lowPriceUsd: pool.priceUsd,
+    entryLiquidityUsd: pool.liquidityUsd,
+    currentLiquidityUsd: pool.liquidityUsd,
+    qty,
+    buySellRatio5m: pool.buySellRatio5m,
+    m5Change: pool.m5Change,
+    vol5m: pool.vol5m,
+    unrealizedPnlUsd: Number((estInitNet - allocUsd).toFixed(2)),
+    unrealizedPnlPct: Number((((estInitNet - allocUsd) / allocUsd) * 100).toFixed(2)),
+    strategyVersion: state.strategyVersion,
+    ...extra,
+  };
+  state.openPositions.push(pos);
+  return pos;
+}
+
+// Single place that books an exit. The caller removes the position from state.openPositions.
+function closePosition(state, cfg, pos, { netUsd, exitFeeUsd = 0, exitSlipUsd = 0, exitPriceUsd, exitReason, exitCategory }) {
+  const realized = netUsd - pos.investedUsd;
+  const heldMinutes = (Date.now() - new Date(pos.entryTime).getTime()) / 60000;
+  state.cash = Number((state.cash + netUsd).toFixed(4));
+  state.totalFeesPaid = Number((state.totalFeesPaid + exitFeeUsd).toFixed(4));
+  state.totalSlippagePaid = Number(((state.totalSlippagePaid || 0) + Math.max(0, exitSlipUsd)).toFixed(4));
+  state.realizedPnl = Number((state.realizedPnl + realized).toFixed(4));
+
+  state.closedTrades.unshift({
+    network: pos.network,
+    symbol: pos.symbol,
+    pairName: pos.pairName,
+    tokenAddress: pos.tokenAddress,
+    poolAddress: pos.poolAddress,
+    gmgnUrl: pos.gmgnUrl,
+    dexScreenerUrl: pos.dexScreenerUrl,
+    entryTime: pos.entryTime,
+    exitTime: new Date().toISOString(),
+    heldMinutes: Number(heldMinutes.toFixed(1)),
+    investedUsd: pos.investedUsd,
+    entryPriceUsd: pos.entryPriceUsd,
+    exitPriceUsd,
+    pnlUsd: Number(realized.toFixed(2)),
+    pnlPct: Number(((realized / pos.investedUsd) * 100).toFixed(2)),
+    totalFeesUsd: Number((Number(pos.entryFeeUsd || 0) + exitFeeUsd).toFixed(3)),
+    entryReason: pos.entryReason,
+    exitReason,
+    exitCategory,
+    entrySource: pos.entrySource,
+    copiedFromWallet: pos.copiedFromWallet,
+    copiedFromLabel: pos.copiedFromLabel,
+    strategyVersion: pos.strategyVersion,
+  });
+
+  // Do not jump straight back into a token we just left.
+  const cooldownMinutes = cfg.risk?.reentryCooldownMinutes;
+  if (cooldownMinutes > 0 && pos.tokenAddress) {
+    if (!state.tokenCooldowns) state.tokenCooldowns = {};
+    state.tokenCooldowns[`${pos.network}:${pos.tokenAddress}`] = new Date(Date.now() + cooldownMinutes * 60000).toISOString();
+  }
+
+  // A run of losses pauses new entries for a while.
+  if (!state.risk) state.risk = { consecutiveLosses: 0 };
+  state.risk.consecutiveLosses = realized < 0 ? (state.risk.consecutiveLosses || 0) + 1 : 0;
+  const maxLosses = cfg.risk?.maxConsecutiveLosses;
+  if (maxLosses > 0 && state.risk.consecutiveLosses >= maxLosses && !entriesPaused(state)) {
+    const pauseMinutes = cfg.risk?.pauseMinutesAfterLosses ?? 60;
+    pauseEntries(state, Date.now() + pauseMinutes * 60000, `連續虧損 ${state.risk.consecutiveLosses} 筆`);
+    state.risk.consecutiveLosses = 0;
+  }
+  return realized;
+}
+
+// What a tracked wallet actually did in one transaction. A token balance going up is not proof of a buy:
+// anyone can airdrop a token into a wallet to bait copy traders, so we also look at who signed and what was paid.
+function analyzeWalletTx(tx, walletAddress) {
+  const meta = tx?.meta || {};
+  const sumByMint = (balances) => {
+    const out = new Map();
+    for (const b of balances || []) {
+      if (b.owner === walletAddress) out.set(b.mint, (out.get(b.mint) || 0) + (b.uiTokenAmount?.uiAmount || 0));
+    }
+    return out;
+  };
+  const preMap = sumByMint(meta.preTokenBalances);
+  const postMap = sumByMint(meta.postTokenBalances);
+  const tokenDeltas = new Map();
+  let spentQuote = false;
+  let receivedQuote = false;
+  for (const mint of new Set([...preMap.keys(), ...postMap.keys()])) {
+    const pre = preMap.get(mint) || 0;
+    const diff = (postMap.get(mint) || 0) - pre;
+    tokenDeltas.set(mint, { diff, pre });
+    if (IGNORED_SOL_MINTS.has(mint)) {
+      if (diff < -1e-9) spentQuote = true;
+      if (diff > 1e-9) receivedQuote = true;
+    }
+  }
+  const keys = tx?.transaction?.message?.accountKeys || [];
+  const idx = keys.findIndex((k) => (typeof k === 'string' ? k : k?.pubkey) === walletAddress);
+  const isSigner = idx !== -1 && (typeof keys[idx] === 'string' ? idx === 0 : keys[idx].signer === true);
+  const solDelta = idx !== -1 ? (Number(meta.postBalances?.[idx] ?? 0) - Number(meta.preBalances?.[idx] ?? 0)) / 1e9 : 0;
+  return { tokenDeltas, isSigner, solDelta, spentQuote, receivedQuote };
 }
 
 async function checkSolTokenSecurity(mint, cfg) {
@@ -389,18 +665,25 @@ function parsePool(raw, network, sourceTag) {
   };
 }
 
-function evaluateCandidate(p, cfg, heldTokens) {
+function evaluateCandidate(p, cfg, heldTokens, cooldowns = {}) {
   const f = cfg.filters;
   const symUpper = p.symbol.toUpperCase();
 
   if (!p.priceUsd || p.priceUsd <= 0) return { eligible: false, score: 0, note: '無有效報價' };
   if (EXCLUDED_SYMBOLS.has(symUpper)) return { eligible: false, score: 0, note: '略過主流幣／穩定幣' };
   if (heldTokens.has(`${p.network}:${p.tokenAddress}`)) return { eligible: false, score: 0, note: '已在持倉中' };
+  const cooldownUntil = cooldowns?.[`${p.network}:${p.tokenAddress}`];
+  if (cooldownUntil && new Date(cooldownUntil).getTime() > Date.now()) {
+    return { eligible: false, score: 0, note: '剛出場冷卻中，暫不重複進場' };
+  }
   if (p.liquidityUsd < f.minLiquidityUsd) {
     return { eligible: false, score: 10, note: `流動性過低 ($${Math.round(p.liquidityUsd)} < $${f.minLiquidityUsd})` };
   }
   if (p.fdvUsd > 0 && p.fdvUsd > f.maxFdvUsd) {
     return { eligible: false, score: 15, note: `市值過大 ($${(p.fdvUsd / 1e6).toFixed(1)}M)` };
+  }
+  if (f.minPoolAgeMinutes > 0 && p.ageMinutes != null && p.ageMinutes < f.minPoolAgeMinutes) {
+    return { eligible: false, score: 12, note: `池子太新 (${p.ageMinutes} 分 < ${f.minPoolAgeMinutes} 分)` };
   }
   if (p.buys15m >= 12 && p.sells15m < f.minSells15mForHoneypotCheck) {
     return { eligible: false, score: 0, note: `疑似貔貅盤風控 (15m 買${p.buys15m}/賣${p.sells15m})` };
@@ -423,6 +706,12 @@ function evaluateCandidate(p, cfg, heldTokens) {
   }
   if (p.m5Change > f.maxM5ChangePct) {
     return { eligible: false, score: 40, note: `5m 漲幅過陡防追高 (+${p.m5Change.toFixed(1)}%)` };
+  }
+  if (f.maxH1ChangePct != null && p.h1Change > f.maxH1ChangePct) {
+    return { eligible: false, score: 38, note: `1h 已漲過多防接盤 (+${p.h1Change.toFixed(0)}%)` };
+  }
+  if (f.minH1ChangePct != null && p.h1Change < f.minH1ChangePct) {
+    return { eligible: false, score: 38, note: `1h 跌幅過深 (${p.h1Change.toFixed(0)}%)` };
   }
 
   // Multi-factor scoring (0 - 100)
@@ -517,29 +806,8 @@ async function updateOpenPositions(state, cfg) {
         if (!pos.missingPriceSince) pos.missingPriceSince = new Date().toISOString();
         const missingMinutes = (Date.now() - new Date(pos.missingPriceSince).getTime()) / 60000;
         if (missingMinutes >= timeoutMinutes) {
-          const heldMinutes = (Date.now() - new Date(pos.entryTime).getTime()) / 60000;
           const exitReason = `查無報價超過 ${timeoutMinutes} 分鐘，視為歸零結算`;
-          state.realizedPnl = Number((state.realizedPnl - pos.investedUsd).toFixed(4));
-          state.closedTrades.unshift({
-            network: pos.network,
-            symbol: pos.symbol,
-            pairName: pos.pairName,
-            tokenAddress: pos.tokenAddress,
-            poolAddress: pos.poolAddress,
-            gmgnUrl: pos.gmgnUrl,
-            dexScreenerUrl: pos.dexScreenerUrl,
-            entryTime: pos.entryTime,
-            exitTime: new Date().toISOString(),
-            heldMinutes: Number(heldMinutes.toFixed(1)),
-            investedUsd: pos.investedUsd,
-            entryPriceUsd: pos.entryPriceUsd,
-            exitPriceUsd: 0,
-            pnlUsd: Number((-pos.investedUsd).toFixed(2)),
-            pnlPct: -100,
-            totalFeesUsd: Number(Number(pos.entryFeeUsd || 0).toFixed(3)),
-            entryReason: pos.entryReason,
-            exitReason,
-          });
+          closePosition(state, cfg, pos, { netUsd: 0, exitPriceUsd: 0, exitReason, exitCategory: 'missingPrice' });
           console.log(`[平倉] ${pos.network.toUpperCase()} ${pos.symbol} | 損益 -${pos.investedUsd.toFixed(2)} USD | ${exitReason}`);
           continue;
         }
@@ -596,13 +864,18 @@ async function updateOpenPositions(state, cfg) {
     pos.heldMinutes = Number(heldMinutes.toFixed(1));
 
     let exitReason = null;
+    let exitCategory = null;
     if (isRuggedPool) {
+      exitCategory = 'rug';
       exitReason = `流動性驟降撤池風控 (-${(liqChangePct * 100).toFixed(0)}%，依真實殘值結算)`;
     } else if (grossChangePct <= -cfg.exit.stopLossPct) {
+      exitCategory = 'stopLoss';
       exitReason = `觸發硬停損 (${(grossChangePct * 100).toFixed(1)}%)`;
     } else if (grossChangePct >= cfg.exit.takeProfitPct) {
+      exitCategory = 'takeProfit';
       exitReason = `觸發停利目標 (+${(grossChangePct * 100).toFixed(1)}%)`;
     } else if (peakChangePct >= cfg.exit.trailingActivatePct && dropFromPeakPct >= cfg.exit.trailingDistancePct) {
+      exitCategory = 'trailing';
       exitReason = `移動停利出場 (最高 +${(peakChangePct * 100).toFixed(1)}%，回落 ${(dropFromPeakPct * 100).toFixed(1)}%)`;
     } else if (
       cfg.exit.stagnantMinutes &&
@@ -612,37 +885,21 @@ async function updateOpenPositions(state, cfg) {
         (live.vol5m < (cfg.exit.stagnantMinVolume5mUsd ?? 800) && Math.abs(live.m5Change) < 1.5 && grossChangePct < 0.05)
       )
     ) {
+      exitCategory = 'stagnant';
       exitReason = `死水不動強制換倉 (持有 ${heldMinutes.toFixed(0)} 分，5m量 $${Math.round(live.vol5m)}，波動過低)`;
     } else if (heldMinutes >= cfg.exit.maxHoldMinutes && live.buySellRatio5m < cfg.exit.weakMomentumBuySellRatio5m && live.m5Change < 0) {
+      exitCategory = 'timeout';
       exitReason = `超時且買盤動能衰退 (${heldMinutes.toFixed(0)} 分鐘，買賣比 ${live.buySellRatio5m})`;
     }
 
     if (exitReason) {
-      state.cash = Number((state.cash + estNetUsd).toFixed(4));
-      state.totalFeesPaid = Number((state.totalFeesPaid + estExitFee).toFixed(4));
-      state.totalSlippagePaid = Number(((state.totalSlippagePaid || 0) + estExitSlipUsd).toFixed(4));
-      const realized = estNetUsd - pos.investedUsd;
-      state.realizedPnl = Number((state.realizedPnl + realized).toFixed(4));
-
-      state.closedTrades.unshift({
-        network: pos.network,
-        symbol: pos.symbol,
-        pairName: pos.pairName,
-        tokenAddress: pos.tokenAddress,
-        poolAddress: pos.poolAddress,
-        gmgnUrl: pos.gmgnUrl,
-        dexScreenerUrl: pos.dexScreenerUrl,
-        entryTime: pos.entryTime,
-        exitTime: new Date().toISOString(),
-        heldMinutes: Number(heldMinutes.toFixed(1)),
-        investedUsd: pos.investedUsd,
-        entryPriceUsd: pos.entryPriceUsd,
+      const realized = closePosition(state, cfg, pos, {
+        netUsd: estNetUsd,
+        exitFeeUsd: estExitFee,
+        exitSlipUsd: estExitSlipUsd,
         exitPriceUsd: estExitPrice,
-        pnlUsd: Number(realized.toFixed(2)),
-        pnlPct: Number(((realized / pos.investedUsd) * 100).toFixed(2)),
-        totalFeesUsd: Number((pos.entryFeeUsd + estExitFee).toFixed(3)),
-        entryReason: pos.entryReason,
         exitReason,
+        exitCategory,
       });
       console.log(`[平倉] ${pos.network.toUpperCase()} ${pos.symbol} | 損益 ${realized >= 0 ? '+' : ''}${realized.toFixed(2)} USD | ${exitReason}`);
     } else {
@@ -701,7 +958,7 @@ async function scanAndTrade(state, cfg) {
   const evaluated = [];
 
   for (const pool of poolMap.values()) {
-    const res = evaluateCandidate(pool, cfg, heldTokens);
+    const res = evaluateCandidate(pool, cfg, heldTokens, state.tokenCooldowns);
     evaluated.push({ ...pool, ...res });
   }
 
@@ -709,12 +966,19 @@ async function scanAndTrade(state, cfg) {
   state.latestCandidates = evaluated.slice(0, 24);
 
   const plan = state.dynamicPlan || computeDynamicPlan(state, cfg);
+  if (entriesPaused(state)) return; // candidates are still listed; only new entries are held back
   const eligibleList = evaluated.filter((c) => c.eligible);
   for (const cand of eligibleList) {
     if (state.openPositions.length >= plan.maxOpenPositions) break;
-    const alloc = Math.min(plan.tradeSizeUsd, state.cash);
-    if (alloc < 5) break;
+    const wantUsd = Math.min(plan.tradeSizeUsd, state.cash);
+    if (wantUsd < MIN_ALLOC_USD) break;
     if (heldTokens.has(`${cand.network}:${cand.tokenAddress}`)) continue;
+    const alloc = capAllocByLiquidity(wantUsd, cand.liquidityUsd, cfg);
+    if (alloc < MIN_ALLOC_USD) {
+      cand.eligible = false;
+      cand.note = `池子太淺，依流動性上限可下金額不足 ($${alloc.toFixed(2)})`;
+      continue;
+    }
 
     // Pre-buy on-chain security & insider check (RugCheck)
     if (cand.network === 'solana' && cand.tokenAddress) {
@@ -729,50 +993,12 @@ async function scanAndTrade(state, cfg) {
       cand.note = `${cand.note}｜${sec.summary}`;
     }
 
-    const entryFeeUsd = alloc * cfg.dexFeePct;
-    const netSpendUsd = alloc - entryFeeUsd;
-    const entrySlipPct = calcDynamicSlippagePct(netSpendUsd, cand.liquidityUsd, cfg);
-    const effectiveEntryPrice = cand.priceUsd * (1 + entrySlipPct);
-    const entrySlipUsd = netSpendUsd * entrySlipPct;
-    const qty = netSpendUsd / effectiveEntryPrice;
-
-    state.cash = Number((state.cash - alloc).toFixed(4));
-    state.totalFeesPaid = Number((state.totalFeesPaid + entryFeeUsd).toFixed(4));
-    state.totalSlippagePaid = Number(((state.totalSlippagePaid || 0) + entrySlipUsd).toFixed(4));
     heldTokens.add(`${cand.network}:${cand.tokenAddress}`);
-
-    const exitSlipInit = calcDynamicSlippagePct(netSpendUsd, cand.liquidityUsd, cfg);
-    const estInitExitPrice = cand.priceUsd * (1 - exitSlipInit);
-    const estInitNet = qty * estInitExitPrice * (1 - cfg.dexFeePct);
-
-    const pos = {
-      network: cand.network,
-      symbol: cand.symbol,
-      pairName: cand.pairName,
-      dexId: cand.dexId,
-      tokenAddress: cand.tokenAddress,
-      poolAddress: cand.poolAddress,
-      gmgnUrl: cand.gmgnUrl,
-      dexScreenerUrl: cand.dexScreenerUrl,
-      entryTime: new Date().toISOString(),
-      heldMinutes: 0,
-      investedUsd: Number(alloc.toFixed(2)),
-      entryFeeUsd: Number(entryFeeUsd.toFixed(4)),
-      entryPriceUsd: effectiveEntryPrice,
-      currentPriceUsd: cand.priceUsd,
-      peakPriceUsd: cand.priceUsd,
-      entryLiquidityUsd: cand.liquidityUsd,
-      currentLiquidityUsd: cand.liquidityUsd,
-      qty,
-      buySellRatio5m: cand.buySellRatio5m,
-      m5Change: cand.m5Change,
-      unrealizedPnlUsd: Number((estInitNet - alloc).toFixed(2)),
-      unrealizedPnlPct: Number((((estInitNet - alloc) / alloc) * 100).toFixed(2)),
+    const pos = openPosition(state, cfg, cand, alloc, {
       score: cand.score,
       entryReason: cand.note,
-    };
-
-    state.openPositions.push(pos);
+      entrySource: `掃描｜${cand.sourceTag}`,
+    });
     console.log(`[買進] ${pos.network.toUpperCase()} ${pos.symbol} ($${alloc.toFixed(2)}) | ${pos.entryReason}`);
   }
 }
@@ -803,6 +1029,11 @@ function saveOutputs(state, cfg) {
   const totalEquity = calcTotalEquity(state, cfg);
   state.totalEquity = totalEquity;
   state.totalReturnPct = Number((((totalEquity - state.startingCapital) / state.startingCapital) * 100).toFixed(2));
+
+  state.peakEquity = Math.max(state.peakEquity ?? state.startingCapital, totalEquity);
+  const drawdownPct = state.peakEquity > 0 ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100 : 0;
+  state.maxDrawdownPct = Number(Math.max(state.maxDrawdownPct ?? 0, drawdownPct).toFixed(2));
+  state.stats = computeStats(state.closedTrades);
 
   state.equityHistory.push({ time: nowIso, equity: totalEquity });
   if (state.equityHistory.length > 500) {
@@ -851,6 +1082,19 @@ function saveOutputs(state, cfg) {
         `| ${t.network.toUpperCase()} | ${t.symbol} | ${t.heldMinutes} 分 | ${t.pnlUsd >= 0 ? '+' : ''}${t.pnlUsd.toFixed(2)} | ${t.pnlPct >= 0 ? '+' : ''}${t.pnlPct.toFixed(2)}% | ${t.exitReason} |`
       );
     }
+  }
+
+  const fmtUsd = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+  const statRow = (label, s) =>
+    `| ${label} | ${s.trades} | ${s.winRatePct}% | ${fmtUsd(s.totalPnlUsd)} | ${fmtUsd(s.avgWinUsd)} | ${fmtUsd(s.avgLossUsd)} | ${s.payoffRatio ?? '-'} | ${fmtUsd(s.expectancyUsd)} |`;
+  md.push('', '## 績效統計', '', `- **最大回撤**：${state.maxDrawdownPct}%｜**策略設定版本**：${state.strategyVersion || '-'}`);
+  if (entriesPaused(state)) md.push(`- **風控暫停進場中**：${state.risk.pauseReason}（至 ${state.risk.pausedUntil}）`);
+  if (state.stats.overall.trades > 0) {
+    md.push('', '| 項目 | 筆數 | 勝率 | 總損益 | 平均賺 | 平均賠 | 賺賠比 | 每筆期望值 |', '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    md.push(statRow('**整體**', state.stats.overall));
+    for (const s of state.stats.bySource) md.push(statRow(`進場：${s.key}`, s));
+    for (const s of state.stats.byExit) md.push(statRow(`出場：${s.key}`, s));
+    for (const s of state.stats.byWallet) md.push(statRow(`錢包：${s.key}`, s));
   }
 
   writeFileAtomic(REPORT_MD_PATH, md.join('\n') + '\n');
@@ -926,22 +1170,15 @@ async function trackSmartMoney(state, cfg) {
         ]);
         if (!tx || !tx.meta) continue;
 
-        const preMap = new Map();
-        for (const b of tx.meta.preTokenBalances || []) {
-          if (b.owner === w.address) preMap.set(b.mint, (preMap.get(b.mint) || 0) + (b.uiTokenAmount?.uiAmount || 0));
-        }
-        const postMap = new Map();
-        for (const b of tx.meta.postTokenBalances || []) {
-          if (b.owner === w.address) postMap.set(b.mint, (postMap.get(b.mint) || 0) + (b.uiTokenAmount?.uiAmount || 0));
-        }
-
-        const mints = new Set([...preMap.keys(), ...postMap.keys()]);
+        const flow = analyzeWalletTx(tx, w.address);
+        const minSolFlow = sm.minSolFlowForCopy ?? 0.01;
+        const paidForIt = flow.isSigner && (flow.solDelta <= -minSolFlow || flow.spentQuote);
+        const gotPaid = flow.isSigner && (flow.solDelta >= minSolFlow || flow.receivedQuote);
         const txTimeIso = s.blockTime ? new Date(s.blockTime * 1000).toISOString() : new Date().toISOString();
         const ageMinutes = s.blockTime ? (Date.now() - s.blockTime * 1000) / 60000 : 0;
 
-        for (const mint of mints) {
+        for (const [mint, { diff, pre }] of flow.tokenDeltas) {
           if (IGNORED_SOL_MINTS.has(mint)) continue;
-          const diff = (postMap.get(mint) || 0) - (preMap.get(mint) || 0);
           if (Math.abs(diff) < 1e-6) continue;
 
           const action = diff > 0 ? 'BUY' : 'SELL';
@@ -950,10 +1187,16 @@ async function trackSmartMoney(state, cfg) {
           let pool = null;
 
           if (!isInit && action === 'BUY' && sm.copyBuyEnabled) {
-            if (ageMinutes > (sm.maxSignalAgeMinutes || 15)) {
+            if (!paidForIt) {
+              statusNote = '非主動買進（疑似空投／轉入），不跟單';
+            } else if (ageMinutes > (sm.maxSignalAgeMinutes || 15)) {
               statusNote = `訊號過舊 (${ageMinutes.toFixed(0)}分)`;
             } else if (heldTokens.has(`solana:${mint}`)) {
               statusNote = '已在持倉中';
+            } else if (entriesPaused(state)) {
+              statusNote = '風控暫停進場中';
+            } else if (isInCooldown(state, 'solana', mint)) {
+              statusNote = '剛出場冷卻中';
             } else if (state.openPositions.length >= (state.dynamicPlan?.maxOpenPositions || cfg.maxOpenPositions)) {
               statusNote = '倉位已滿略過';
             } else {
@@ -973,52 +1216,25 @@ async function trackSmartMoney(state, cfg) {
                   statusNote = `安檢攔截：${sec.summary}`;
                   console.log(`[聰明錢安檢攔截] ${w.label} -> ${pool.symbol} | ${sec.summary}`);
                 } else {
-                const alloc = Math.min(state.dynamicPlan?.copyTradeSizeUsd || sm.copyTradeSizeUsd || cfg.tradeSizeUsd, state.cash);
-                if (alloc >= 5) {
-                  const entryFeeUsd = alloc * cfg.dexFeePct;
-                  const netSpendUsd = alloc - entryFeeUsd;
-                  const effectiveEntryPrice = pool.priceUsd * (1 + cfg.slippagePct);
-                  const qty = netSpendUsd / effectiveEntryPrice;
-                  state.cash = Number((state.cash - alloc).toFixed(4));
-                  state.totalFeesPaid = Number((state.totalFeesPaid + entryFeeUsd).toFixed(4));
-                  heldTokens.add(`solana:${mint}`);
-
-                  const estInitNet = qty * pool.priceUsd * (1 - cfg.slippagePct) * (1 - cfg.dexFeePct);
-                  const pos = {
-                    network: 'solana',
-                    symbol: pool.symbol,
-                    pairName: pool.pairName,
-                    dexId: pool.dexId,
-                    tokenAddress: mint,
-                    poolAddress: pool.poolAddress,
-                    gmgnUrl: `https://gmgn.ai/sol/token/${mint}`,
-                    dexScreenerUrl: pool.dexScreenerUrl,
-                    entryTime: new Date().toISOString(),
-                    heldMinutes: 0,
-                    investedUsd: Number(alloc.toFixed(2)),
-                    entryFeeUsd: Number(entryFeeUsd.toFixed(4)),
-                    entryPriceUsd: effectiveEntryPrice,
-                    currentPriceUsd: pool.priceUsd,
-                    peakPriceUsd: pool.priceUsd,
-                    lowPriceUsd: pool.priceUsd,
-                    entryLiquidityUsd: pool.liquidityUsd,
-                    currentLiquidityUsd: pool.liquidityUsd,
-                    qty,
-                    buySellRatio5m: pool.buySellRatio5m,
-                    m5Change: pool.m5Change,
-                    vol5m: pool.vol5m,
-                    unrealizedPnlUsd: Number((estInitNet - alloc).toFixed(2)),
-                    unrealizedPnlPct: Number((((estInitNet - alloc) / alloc) * 100).toFixed(2)),
-                    score: 95,
-                    copiedFromWallet: w.address,
-                    entryReason: `聰明錢跟單 [${w.label}] 買進`,
-                  };
-                  state.openPositions.push(pos);
-                  statusNote = `已跟單買進 $${alloc.toFixed(0)}`;
-                  console.log(`[聰明錢跟單買進] ${w.label} -> ${pool.symbol} ($${alloc.toFixed(2)})`);
-                } else {
-                  statusNote = '可用現金不足';
-                }
+                  const wantUsd = Math.min(state.dynamicPlan?.copyTradeSizeUsd || sm.copyTradeSizeUsd || cfg.tradeSizeUsd, state.cash);
+                  const alloc = capAllocByLiquidity(wantUsd, pool.liquidityUsd, cfg);
+                  if (alloc >= MIN_ALLOC_USD) {
+                    heldTokens.add(`solana:${mint}`);
+                    openPosition(state, cfg, pool, alloc, {
+                      network: 'solana',
+                      tokenAddress: mint,
+                      gmgnUrl: `https://gmgn.ai/sol/token/${mint}`,
+                      score: 95,
+                      copiedFromWallet: w.address,
+                      copiedFromLabel: w.label,
+                      entryReason: `聰明錢跟單 [${w.label}] 買進`,
+                      entrySource: '聰明錢跟單',
+                    });
+                    statusNote = `已跟單買進 $${alloc.toFixed(0)}`;
+                    console.log(`[聰明錢跟單買進] ${w.label} -> ${pool.symbol} ($${alloc.toFixed(2)})`);
+                  } else {
+                    statusNote = '可用現金不足';
+                  }
                 }
               }
             }
@@ -1027,39 +1243,30 @@ async function trackSmartMoney(state, cfg) {
             if (idx !== -1) {
               const pos = state.openPositions[idx];
               symbol = pos.symbol;
-              const estExitPrice = pos.currentPriceUsd * (1 - cfg.slippagePct);
-              const estGrossUsd = pos.qty * estExitPrice;
-              const estExitFee = estGrossUsd * cfg.dexFeePct;
-              const estNetUsd = estGrossUsd - estExitFee;
-              const realized = estNetUsd - pos.investedUsd;
-              state.cash = Number((state.cash + estNetUsd).toFixed(4));
-              state.totalFeesPaid = Number((state.totalFeesPaid + estExitFee).toFixed(4));
-              state.realizedPnl = Number((state.realizedPnl + realized).toFixed(4));
-              const heldMinutes = (Date.now() - new Date(pos.entryTime).getTime()) / 60000;
-
-              state.closedTrades.unshift({
-                network: pos.network,
-                symbol: pos.symbol,
-                pairName: pos.pairName,
-                tokenAddress: pos.tokenAddress,
-                poolAddress: pos.poolAddress,
-                gmgnUrl: pos.gmgnUrl,
-                dexScreenerUrl: pos.dexScreenerUrl,
-                entryTime: pos.entryTime,
-                exitTime: new Date().toISOString(),
-                heldMinutes: Number(heldMinutes.toFixed(1)),
-                investedUsd: pos.investedUsd,
-                entryPriceUsd: pos.entryPriceUsd,
-                exitPriceUsd: estExitPrice,
-                pnlUsd: Number(realized.toFixed(2)),
-                pnlPct: Number(((realized / pos.investedUsd) * 100).toFixed(2)),
-                totalFeesUsd: Number((pos.entryFeeUsd + estExitFee).toFixed(3)),
-                entryReason: pos.entryReason,
-                exitReason: `聰明錢 [${w.label}] 賣出跟隨平倉`,
-              });
-              state.openPositions.splice(idx, 1);
-              statusNote = `已跟隨賣出 (${realized >= 0 ? '+' : ''}$${realized.toFixed(2)})`;
-              console.log(`[聰明錢跟單賣出] ${w.label} -> ${pos.symbol} (${realized >= 0 ? '+' : ''}$${realized.toFixed(2)})`);
+              const soldFraction = pre > 0 ? Math.min(1, -diff / pre) : 1;
+              const minFraction = sm.copySellMinFraction ?? 0.5;
+              if (!gotPaid) {
+                statusNote = '轉出而非賣出，不跟賣';
+              } else if (soldFraction < minFraction) {
+                statusNote = `僅減碼 ${(soldFraction * 100).toFixed(0)}%，未達跟賣門檻`;
+              } else {
+                const rawGrossUsd = pos.qty * pos.currentPriceUsd;
+                const slipPct = calcDynamicSlippagePct(rawGrossUsd, pos.currentLiquidityUsd || pos.entryLiquidityUsd, cfg);
+                const estExitPrice = pos.currentPriceUsd * (1 - slipPct);
+                const estGrossUsd = pos.qty * estExitPrice;
+                const estExitFee = estGrossUsd * cfg.dexFeePct;
+                const realized = closePosition(state, cfg, pos, {
+                  netUsd: estGrossUsd - estExitFee,
+                  exitFeeUsd: estExitFee,
+                  exitSlipUsd: rawGrossUsd - estGrossUsd,
+                  exitPriceUsd: estExitPrice,
+                  exitReason: `聰明錢 [${w.label}] 賣出跟隨平倉`,
+                  exitCategory: 'copySell',
+                });
+                state.openPositions.splice(idx, 1);
+                statusNote = `已跟隨賣出 (${realized >= 0 ? '+' : ''}$${realized.toFixed(2)})`;
+                console.log(`[聰明錢跟單賣出] ${w.label} -> ${pos.symbol} (${realized >= 0 ? '+' : ''}$${realized.toFixed(2)})`);
+              }
             }
           }
 
@@ -1122,9 +1329,12 @@ async function runCycle() {
   const cfg = loadConfig();
   const state = loadOrInitState(cfg);
   state.lastError = null;
+  state.strategyVersion = strategyVersion(cfg);
+  pruneCooldowns(state);
 
   await updateOpenPositions(state, cfg);
   state.dynamicPlan = computeDynamicPlan(state, cfg);
+  updateRiskState(state, cfg, state.dynamicPlan.equity);
   await trackSmartMoney(state, cfg);
   await scanAndTrade(state, cfg);
   state.dynamicPlan = computeDynamicPlan(state, cfg);
@@ -1151,4 +1361,20 @@ async function main() {
   } while (true);
 }
 
-main();
+// Only start trading when run directly (node live-trader.mjs); importing the file, e.g. from tests, does nothing.
+const isDirectRun = Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+if (isDirectRun) main();
+
+export {
+  analyzeWalletTx,
+  calcDynamicSlippagePct,
+  capAllocByLiquidity,
+  closePosition,
+  computeStats,
+  entriesPaused,
+  evaluateCandidate,
+  openPosition,
+  strategyVersion,
+  trackSmartMoney,
+  updateRiskState,
+};

@@ -26,20 +26,30 @@
     "minBuySellRatio5m": 1.25,
     "minM5ChangePct": 2.5,
     "maxM5ChangePct": 55.0,
+    "minH1ChangePct": -50,
+    "maxH1ChangePct": 300,
+    "minPoolAgeMinutes": 10,
     "minSells15mForHoneypotCheck": 3
   },
   "exit": {
     "stopLossPct": 0.18,
-    "takeProfitPct": 0.55,
+    "takeProfitPct": 1.0,
     "trailingActivatePct": 0.18,
     "trailingDistancePct": 0.08,
     "liquidityDropRugPct": 0.50,
-    "stagnantMinutes": 15,
+    "stagnantMinutes": 30,
     "stagnantMinVolume5mUsd": 1500,
     "stagnantMaxMovePct": 0.04,
     "maxHoldMinutes": 45,
     "missingPriceTimeoutMinutes": 10,
     "weakMomentumBuySellRatio5m": 0.75
+  },
+  "risk": {
+    "maxPctOfPoolLiquidity": 0.005,
+    "reentryCooldownMinutes": 60,
+    "maxDailyLossPct": 0.10,
+    "maxConsecutiveLosses": 4,
+    "pauseMinutesAfterLosses": 60
   },
   "securityCheck": {
     "enabled": true,
@@ -60,6 +70,8 @@
     "copyTradeSizeUsd": 70,
     "minLiquidityUsdForCopy": 12000,
     "maxSignalAgeMinutes": 15,
+    "minSolFlowForCopy": 0.01,
+    "copySellMinFraction": 0.5,
     "wallets": [
       { "label": "SM-01 (Bwdh18)", "address": "Bwdh18LjinKvmaaygPVukBpjisPy1VkrnzKUAYuzHuNc" },
       { "label": "SM-02 (733N2b)", "address": "733N2bbMV9EAwRsNkefQx17RCTPhwNzgdSi96e4eqfaU" },
